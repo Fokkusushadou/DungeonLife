@@ -104,6 +104,7 @@ export interface IStorage {
   // Location-based operations
   getNearbyMonsters(latitude: number, longitude: number, radius: number): Promise<Monster[]>;
   getNearbyMonstersForLevel(latitude: number, longitude: number, radius: number, characterLevel: number): Promise<Monster[]>;
+  getNearbyMonstersForLevelRange(latitude: number, longitude: number, radius: number, minLevel: number, maxLevel: number): Promise<Monster[]>;
   getNearbyResourceNodes(latitude: number, longitude: number, radius: number): Promise<ResourceNode[]>;
   getNearbyCharacters(latitude: number, longitude: number, radius: number, excludeId?: number): Promise<Character[]>;
   
@@ -584,6 +585,10 @@ export class DatabaseStorage implements IStorage {
     const minLevel = Math.max(1, characterLevel - 3);
     const maxLevel = characterLevel + 3;
     
+    return await this.getNearbyMonstersForLevelRange(latitude, longitude, radius, minLevel, maxLevel);
+  }
+
+  async getNearbyMonstersForLevelRange(latitude: number, longitude: number, radius: number, minLevel: number, maxLevel: number): Promise<Monster[]> {
     return await db
       .select()
       .from(monsters)

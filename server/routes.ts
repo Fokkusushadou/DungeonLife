@@ -263,6 +263,88 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Party-shared monsters endpoint
+  app.get('/api/location/party-shared', isAuthenticated, async (req: any, res) => {
+    try {
+      const { latitude, longitude, radius = 1000 } = req.query;
+      const { characterId } = req.query;
+      
+      if (!latitude || !longitude || !characterId) {
+        return res.status(400).json({ message: "Latitude, longitude, and characterId required" });
+      }
+      
+      const lat = parseFloat(latitude as string);
+      const lng = parseFloat(longitude as string);
+      const r = parseInt(radius as string);
+      const charId = parseInt(characterId as string);
+      
+      // Get character and party information
+      const character = await storage.getCharacterById(charId);
+      if (!character) {
+        return res.status(404).json({ message: "Character not found" });
+      }
+      
+      const party = await storage.getPartyByCharacterId(charId);
+      if (!party) {
+        // No party, fall back to individual monsters
+        const monsters = await storage.getNearbyMonstersForLevel(lat, lng, r, character.level);
+        return res.json({ monsters, party: null, partyMemberLocations: [] });
+      }
+      
+      // Get party members and their locations from active WebSocket connections
+      const partyMembers = await storage.getPartyMembers(party.id);
+      const partyMemberLocations: Array<{characterId: number, latitude: number, longitude: number, level: number}> = [];
+      
+      // Check which party members are online and get their locations
+      clients.forEach((client) => {
+        if (client.characterId && client.location) {
+          const member = partyMembers.find(m => m.character.id === client.characterId);
+          if (member) {
+            partyMemberLocations.push({
+              characterId: client.characterId,
+              latitude: client.location.latitude,
+              longitude: client.location.longitude,
+              level: member.character.level,
+            });
+          }
+        }
+      });
+      
+      // Calculate shared monsters based on all party member locations within proximity
+      const proximityThreshold = 0.01; // Roughly 1km
+      const nearbyPartyMembers = partyMemberLocations.filter(member => {
+        const distance = Math.sqrt(
+          Math.pow(member.latitude - lat, 2) + Math.pow(member.longitude - lng, 2)
+        );
+        return distance <= proximityThreshold;
+      });
+      
+      if (nearbyPartyMembers.length === 0) {
+        // No nearby party members, use individual character level
+        const monsters = await storage.getNearbyMonstersForLevel(lat, lng, r, character.level);
+        return res.json({ monsters, party, partyMemberLocations: nearbyPartyMembers });
+      }
+      
+      // Calculate expanded level range for all nearby party members (each member's ±3 tolerance)
+      const allMemberRanges = nearbyPartyMembers.map(m => ({
+        min: Math.max(1, m.level - 3),
+        max: m.level + 3
+      }));
+      
+      // Combine all member ranges to get the union of monsters any member can see
+      const minLevel = Math.min(...allMemberRanges.map(r => r.min));
+      const maxLevel = Math.max(...allMemberRanges.map(r => r.max));
+      
+      // Get monsters that any party member can see (union of all member level ranges)
+      const monsters = await storage.getNearbyMonstersForLevelRange(lat, lng, r, minLevel, maxLevel);
+      
+      res.json({ monsters, party, partyMemberLocations: nearbyPartyMembers });
+    } catch (error) {
+      console.error("Error fetching party-shared entities:", error);
+      res.status(500).json({ message: "Failed to fetch party-shared entities" });
+    }
+  });
+
   // Location routes
   app.get('/api/location/nearby', isAuthenticated, async (req: any, res) => {
     try {
@@ -436,6 +518,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
               characterId: client.characterId,
               location: message.location,
             });
+            // Also broadcast to party members for shared monster visibility
+            await broadcastToParty(client.characterId!, {
+              type: 'party_member_moved',
+              characterId: client.characterId,
+              location: message.location,
+            });
             break;
             
           case 'combat_action':
@@ -500,7 +588,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       clients.forEach((client) => {
         if (client.ws.readyState === WebSocket.OPEN && 
-            members.some(m => m.characterId === client.characterId)) {
+            members.some(m => m.character.id === client.characterId)) {
           client.ws.send(JSON.stringify(message));
         }
       });
