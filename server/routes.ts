@@ -389,6 +389,228 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Cooperative Combat routes
+  app.post('/api/combat/cooperative-attack', isAuthenticated, async (req: any, res) => {
+    try {
+      const { attackerId, monsterId, weaponBonus = 0 } = req.body;
+      
+      // Get attacker character
+      const attacker = await storage.getCharacterById(attackerId);
+      if (!attacker) {
+        return res.status(404).json({ message: "Character not found" });
+      }
+
+      // Get or create combat session
+      let session = await storage.getActiveCombatSessionForMonster(monsterId);
+      
+      if (!session) {
+        // Create new combat session
+        const monster = await storage.getMonsterWithCurrentHp(monsterId);
+        if (!monster) {
+          return res.status(404).json({ message: "Monster not found" });
+        }
+
+        // Initialize monster's current HP if not set
+        if (monster.currentHp !== monster.hitPoints) {
+          await storage.updateMonsterHealth(monsterId, monster.hitPoints);
+        }
+
+        // Determine if attacker is in a party and get all nearby party members
+        const party = await storage.getPartyByCharacterId(attackerId);
+        let allParticipants = [attackerId];
+        
+        if (party) {
+          // Get party members within proximity
+          const partyMembers = await storage.getPartyMembers(party.id);
+          const nearbyMembers = [];
+          
+          // Check which party members are online and nearby via WebSocket
+          clients.forEach((client) => {
+            if (client.characterId && client.location) {
+              const member = partyMembers.find(m => m.character.id === client.characterId);
+              if (member && member.character.id !== attackerId) {
+                // Calculate distance to attacker (simplified)
+                // In a real implementation, you'd check distance to monster location
+                nearbyMembers.push(member.character.id);
+              }
+            }
+          });
+          
+          allParticipants = [attackerId, ...nearbyMembers];
+        }
+        
+        // Calculate initiative order for all participants
+        const initiativeOrder = [];
+        for (const participantId of allParticipants) {
+          const participant = await storage.getCharacterById(participantId);
+          if (participant) {
+            const initiative = rollD20() + calculateAbilityModifier(participant.dexterity);
+            initiativeOrder.push({ characterId: participantId, initiative });
+          }
+        }
+        
+        // Sort by initiative (highest first)
+        initiativeOrder.sort((a, b) => b.initiative - a.initiative);
+        const sortedParticipants = initiativeOrder.map(p => p.characterId);
+        
+        session = await storage.createCombatSession({
+          monsterId,
+          partyId: party?.id || null,
+          participants: sortedParticipants,
+          currentTurn: 0,
+          roundNumber: 1,
+          isActive: true,
+        });
+      } else {
+        // Join existing session if not already a participant
+        const participants = session.participants as number[];
+        if (!participants.includes(attackerId)) {
+          await storage.joinCombatSession(session.id, attackerId);
+          // Refresh session data
+          session = await storage.getCombatSession(session.id);
+          if (!session) {
+            return res.status(500).json({ message: "Failed to join combat session" });
+          }
+        }
+      }
+
+      // Check if it's the attacker's turn (simplified turn system)
+      const participants = session.participants as number[];
+      const currentPlayerIndex = participants[session.currentTurn];
+      
+      if (currentPlayerIndex !== attackerId) {
+        return res.status(400).json({ 
+          message: "Not your turn",
+          currentTurn: currentPlayerIndex,
+          turnOrder: participants
+        });
+      }
+
+      // Get current monster health
+      const monster = await storage.getMonsterWithCurrentHp(monsterId);
+      if (!monster) {
+        return res.status(404).json({ message: "Monster not found" });
+      }
+
+      if (monster.currentHp <= 0) {
+        await storage.endCombatSession(session.id);
+        return res.status(400).json({ message: "Monster is already dead" });
+      }
+
+      // Combat calculation
+      const attackRoll = rollD20() + calculateAbilityModifier(attacker.strength) + weaponBonus;
+      const damage = attackRoll > 10 ? Math.max(1, rollD20() + calculateAbilityModifier(attacker.strength)) : 0;
+      const result = damage > 0 ? (damage > 15 ? "critical" : "hit") : "miss";
+      
+      // Update monster health
+      const newHp = Math.max(0, monster.currentHp - damage);
+      await storage.updateMonsterHealth(monsterId, newHp);
+      
+      const isKilled = newHp <= 0;
+      const experience = damage > 0 ? damage * 10 : 5;
+      
+      // Log combat action
+      await storage.logCombat({
+        sessionId: session.id,
+        attackerId,
+        monsterId,
+        defenderId: null,
+        damage,
+        damageType: "physical",
+        result: isKilled ? "kill" : result,
+        experience,
+        loot: null,
+      });
+
+      // Advance turn
+      const nextTurn = (session.currentTurn + 1) % participants.length;
+      const nextRound = nextTurn === 0 ? session.roundNumber + 1 : session.roundNumber;
+      
+      if (isKilled) {
+        // End combat session and distribute experience fairly to all participants
+        await storage.endCombatSession(session.id);
+        
+        // Calculate total experience pool for the kill
+        const killBonus = monster.level * 50;
+        const totalExp = experience + killBonus;
+        const expPerParticipant = Math.floor(totalExp / participants.length);
+        
+        // Distribute experience equally among all participants
+        for (const participantId of participants) {
+          const participant = await storage.getCharacterById(participantId);
+          if (participant) {
+            await storage.updateCharacter(participantId, {
+              experience: participant.experience + expPerParticipant,
+            });
+          }
+        }
+
+        // Broadcast combat end to all party members
+        if (participants.length > 1) {
+          for (const participantId of participants) {
+            await broadcastToParty(participantId, {
+              type: 'combat_ended',
+              monsterId,
+              sessionId: session.id,
+              winner: 'party',
+              totalExperience: totalExp,
+              experiencePerParticipant: expPerParticipant,
+              participants,
+            });
+          }
+        }
+      } else {
+        // Award experience to attacker for non-killing hit
+        await storage.updateCharacter(attackerId, {
+          experience: attacker.experience + experience,
+        });
+
+        // Update combat session for next turn
+        await storage.updateCombatSession(session.id, {
+          currentTurn: nextTurn,
+          roundNumber: nextRound,
+        });
+
+        // Broadcast combat action to all party members
+        if (participants.length > 1) {
+          for (const participantId of participants) {
+            await broadcastToParty(participantId, {
+              type: 'combat_action',
+              sessionId: session.id,
+              attackerId,
+              monsterId,
+              damage,
+              result,
+              monsterCurrentHp: newHp,
+              monsterMaxHp: monster.hitPoints,
+              currentTurn: nextTurn,
+              nextTurn: participants[nextTurn],
+              roundNumber: nextRound,
+              participants,
+              turnOrder: participants,
+            });
+          }
+        }
+      }
+
+      res.json({
+        attackRoll,
+        damage,
+        result,
+        experience,
+        sessionId: session.id,
+        monsterCurrentHp: newHp,
+        monsterMaxHp: monster.hitPoints,
+        isKilled,
+        nextTurn: isKilled ? null : participants[nextTurn],
+        participants,
+      });
+    } catch (error) {
+      console.error("Error processing cooperative combat:", error);
+      res.status(500).json({ message: "Failed to process cooperative combat" });
+    }
+  });
+
   // Combat routes
   app.post('/api/combat/attack', isAuthenticated, async (req: any, res) => {
     try {

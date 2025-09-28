@@ -239,6 +239,7 @@ export const monsters = pgTable("monsters", {
   species: varchar("species", { length: 50 }).notNull(),
   level: integer("level").notNull().default(1),
   hitPoints: integer("hit_points").notNull().default(10),
+  currentHp: integer("current_hp").notNull().default(10), // For tracking health in combat
   stats: jsonb("stats").notNull(), // D&D stats
   lootTable: jsonb("loot_table"), // Possible drops
   latitude: decimal("latitude", { precision: 10, scale: 8 }).notNull(),
@@ -249,9 +250,23 @@ export const monsters = pgTable("monsters", {
   createdAt: timestamp("created_at").defaultNow(),
 });
 
+// Combat Sessions - for tracking ongoing cooperative battles
+export const combatSessions = pgTable("combat_sessions", {
+  id: serial("id").primaryKey(),
+  monsterId: integer("monster_id").notNull().references(() => monsters.id),
+  partyId: integer("party_id").references(() => parties.id), // null for solo combat
+  participants: jsonb("participants").notNull(), // Array of character IDs with initiative order
+  currentTurn: integer("current_turn").notNull().default(0), // Index in participants array
+  roundNumber: integer("round_number").notNull().default(1),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  lastAction: timestamp("last_action").defaultNow(),
+});
+
 // Combat Log
 export const combatLog = pgTable("combat_log", {
   id: serial("id").primaryKey(),
+  sessionId: integer("session_id").references(() => combatSessions.id),
   attackerId: integer("attacker_id").references(() => characters.id),
   defenderId: integer("defender_id").references(() => characters.id),
   monsterId: integer("monster_id").references(() => monsters.id),
@@ -407,6 +422,8 @@ export type Pet = typeof pets.$inferSelect;
 export type Monster = typeof monsters.$inferSelect;
 export type ResourceNode = typeof resourceNodes.$inferSelect;
 export type HomeBase = typeof homeBases.$inferSelect;
+export type CombatSession = typeof combatSessions.$inferSelect;
+export type InsertCombatSession = typeof combatSessions.$inferInsert;
 export type CombatLog = typeof combatLog.$inferSelect;
 export type Inventory = typeof inventory.$inferSelect;
 export type CharacterSkill = typeof characterSkills.$inferSelect;

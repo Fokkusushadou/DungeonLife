@@ -15,6 +15,7 @@ import {
   questProgress,
   resourceNodes,
   monsters,
+  combatSessions,
   combatLog,
   homeBases,
   type User,
@@ -32,6 +33,8 @@ import {
   type Monster,
   type ResourceNode,
   type HomeBase,
+  type CombatSession,
+  type InsertCombatSession,
   type CombatLog,
   type Inventory,
   type CharacterSkill,
@@ -110,6 +113,16 @@ export interface IStorage {
   
   // Combat operations
   logCombat(log: Omit<CombatLog, 'id' | 'timestamp'>): Promise<CombatLog>;
+  
+  // Cooperative Combat Session operations
+  createCombatSession(session: Omit<CombatSession, 'id' | 'createdAt' | 'lastAction'>): Promise<CombatSession>;
+  getCombatSession(sessionId: number): Promise<CombatSession | undefined>;
+  getActiveCombatSessionForMonster(monsterId: number): Promise<CombatSession | undefined>;
+  updateCombatSession(sessionId: number, updates: Partial<CombatSession>): Promise<CombatSession | undefined>;
+  endCombatSession(sessionId: number): Promise<boolean>;
+  joinCombatSession(sessionId: number, characterId: number): Promise<boolean>;
+  getMonsterWithCurrentHp(monsterId: number): Promise<Monster | undefined>;
+  updateMonsterHealth(monsterId: number, currentHp: number): Promise<boolean>;
   
   // Home Base operations
   getCharacterHomeBase(characterId: number): Promise<HomeBase | undefined>;
@@ -652,6 +665,76 @@ export class DatabaseStorage implements IStorage {
   async logCombat(log: Omit<CombatLog, 'id' | 'timestamp'>): Promise<CombatLog> {
     const [combatEntry] = await db.insert(combatLog).values(log).returning();
     return combatEntry;
+  }
+
+  // Cooperative Combat Session operations
+  async createCombatSession(session: Omit<CombatSession, 'id' | 'createdAt' | 'lastAction'>): Promise<CombatSession> {
+    const [result] = await db.insert(combatSessions).values({
+      ...session,
+      createdAt: new Date(),
+      lastAction: new Date(),
+    }).returning();
+    return result;
+  }
+
+  async getCombatSession(sessionId: number): Promise<CombatSession | undefined> {
+    const [result] = await db.select().from(combatSessions).where(eq(combatSessions.id, sessionId));
+    return result;
+  }
+
+  async getActiveCombatSessionForMonster(monsterId: number): Promise<CombatSession | undefined> {
+    const [result] = await db
+      .select()
+      .from(combatSessions)
+      .where(and(
+        eq(combatSessions.monsterId, monsterId),
+        eq(combatSessions.isActive, true)
+      ));
+    return result;
+  }
+
+  async updateCombatSession(sessionId: number, updates: Partial<CombatSession>): Promise<CombatSession | undefined> {
+    const [result] = await db
+      .update(combatSessions)
+      .set({ ...updates, lastAction: new Date() })
+      .where(eq(combatSessions.id, sessionId))
+      .returning();
+    return result;
+  }
+
+  async endCombatSession(sessionId: number): Promise<boolean> {
+    const result = await db
+      .update(combatSessions)
+      .set({ isActive: false })
+      .where(eq(combatSessions.id, sessionId));
+    return (result.rowCount || 0) > 0;
+  }
+
+  async joinCombatSession(sessionId: number, characterId: number): Promise<boolean> {
+    const session = await this.getCombatSession(sessionId);
+    if (!session) return false;
+
+    const participants = session.participants as number[];
+    if (participants.includes(characterId)) return true; // Already in session
+
+    const updatedParticipants = [...participants, characterId];
+    const result = await this.updateCombatSession(sessionId, {
+      participants: updatedParticipants
+    });
+    return !!result;
+  }
+
+  async getMonsterWithCurrentHp(monsterId: number): Promise<Monster | undefined> {
+    const [result] = await db.select().from(monsters).where(eq(monsters.id, monsterId));
+    return result;
+  }
+
+  async updateMonsterHealth(monsterId: number, currentHp: number): Promise<boolean> {
+    const result = await db
+      .update(monsters)
+      .set({ currentHp: Math.max(0, currentHp) })
+      .where(eq(monsters.id, monsterId));
+    return (result.rowCount || 0) > 0;
   }
 
   // Home Base operations
