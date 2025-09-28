@@ -64,7 +64,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
       
       // Calculate derived stats
-      const maxHp = calculateHitPoints(characterData.constitution, characterData.level, characterData.characterClass);
+      const level = characterData.level || 1;
+      const constitution = characterData.constitution || 10;
+      const maxHp = calculateHitPoints(constitution, level, characterData.characterClass);
       characterData.maxHp = maxHp;
       characterData.currentHp = maxHp;
       
@@ -267,22 +269,38 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { latitude, longitude, radius = 1000 } = req.query;
       const { characterId } = req.query;
       
-      if (!latitude || !longitude) {
-        return res.status(400).json({ message: "Latitude and longitude required" });
+      if (!latitude || !longitude || !characterId) {
+        return res.status(400).json({ message: "Latitude, longitude, and characterId required" });
       }
       
       const lat = parseFloat(latitude as string);
       const lng = parseFloat(longitude as string);
       const r = parseInt(radius as string);
-      const excludeId = characterId ? parseInt(characterId as string) : undefined;
+      const charId = parseInt(characterId as string);
+      
+      // Get character to determine level for monster filtering
+      const character = await storage.getCharacterById(charId);
+      if (!character) {
+        return res.status(404).json({ message: "Character not found" });
+      }
+      
+      // Get party information to check for nearby party members
+      const party = await storage.getPartyByCharacterId(charId);
+      let partyMemberLocations: Array<{characterId: number, latitude: number, longitude: number}> = [];
+      
+      if (party) {
+        const partyMembers = await storage.getPartyMembers(party.id);
+        // TODO: Get real-time locations from WebSocket connections
+        // For now, we'll just use the character's own location
+      }
       
       const [monsters, resources, characters] = await Promise.all([
-        storage.getNearbyMonsters(lat, lng, r),
+        storage.getNearbyMonstersForLevel(lat, lng, r, character.level),
         storage.getNearbyResourceNodes(lat, lng, r),
-        storage.getNearbyCharacters(lat, lng, r, excludeId),
+        storage.getNearbyCharacters(lat, lng, r, charId),
       ]);
       
-      res.json({ monsters, resources, characters });
+      res.json({ monsters, resources, characters, characterLevel: character.level });
     } catch (error) {
       console.error("Error fetching nearby entities:", error);
       res.status(500).json({ message: "Failed to fetch nearby entities" });
@@ -311,9 +329,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       await storage.logCombat({
         attackerId,
         monsterId,
+        defenderId: null,
         damage,
+        damageType: "physical",
         result,
         experience,
+        loot: null,
       });
       
       // Award experience

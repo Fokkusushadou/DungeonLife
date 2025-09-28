@@ -41,7 +41,7 @@ import {
   type Friendship,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, and, or, sql, gt, lt, inArray } from "drizzle-orm";
+import { eq, and, or, sql, gt, lt, gte, lte, inArray } from "drizzle-orm";
 
 export interface IStorage {
   // User operations
@@ -103,6 +103,7 @@ export interface IStorage {
   
   // Location-based operations
   getNearbyMonsters(latitude: number, longitude: number, radius: number): Promise<Monster[]>;
+  getNearbyMonstersForLevel(latitude: number, longitude: number, radius: number, characterLevel: number): Promise<Monster[]>;
   getNearbyResourceNodes(latitude: number, longitude: number, radius: number): Promise<ResourceNode[]>;
   getNearbyCharacters(latitude: number, longitude: number, radius: number, excludeId?: number): Promise<Character[]>;
   
@@ -566,6 +567,30 @@ export class DatabaseStorage implements IStorage {
       .from(monsters)
       .where(and(
         eq(monsters.isActive, true),
+        or(
+          sql`${monsters.lastKilled} IS NULL`,
+          lt(sql`EXTRACT(EPOCH FROM (NOW() - ${monsters.lastKilled}))`, sql`${monsters.respawnTime}`)
+        ),
+        sql`ST_DWithin(
+          ST_SetSRID(ST_MakePoint(${longitude}, ${latitude}), 4326)::geography,
+          ST_SetSRID(ST_MakePoint(${monsters.longitude}, ${monsters.latitude}), 4326)::geography,
+          ${radius}
+        )`
+      ));
+  }
+
+  async getNearbyMonstersForLevel(latitude: number, longitude: number, radius: number, characterLevel: number): Promise<Monster[]> {
+    // Show monsters within ±3 levels of character (adjustable based on game balance)
+    const minLevel = Math.max(1, characterLevel - 3);
+    const maxLevel = characterLevel + 3;
+    
+    return await db
+      .select()
+      .from(monsters)
+      .where(and(
+        eq(monsters.isActive, true),
+        gte(monsters.level, minLevel),
+        lte(monsters.level, maxLevel),
         or(
           sql`${monsters.lastKilled} IS NULL`,
           lt(sql`EXTRACT(EPOCH FROM (NOW() - ${monsters.lastKilled}))`, sql`${monsters.respawnTime}`)
